@@ -91,35 +91,28 @@ internal class KtorHttpService(
       }
     }
 
-  /**
-   * Repairs only the bundle entries that fail to parse, so one invalid resource leaves the rest of
-   * the bundle as the server sent it. Any other response is repaired whole.
-   */
+  /** Repairs a response that failed to parse. JSON that can't be read at all is left as it is. */
   private fun repair(json: String): String {
     val root = runCatching { lenientJson.parseToJsonElement(json) }.getOrNull() ?: return json
-    val bundle =
-      (root as? JsonObject)?.takeIf { (it["resourceType"] as? JsonPrimitive)?.content == "Bundle" }
-    val entries = bundle?.get("entry") as? JsonArray ?: return encode(repairResource(root))
-    val repaired =
-      entries.map { entry ->
-        val resource = (entry as? JsonObject)?.get("resource") ?: return@map entry
-        if (parses(resource)) {
-          entry
-        } else {
-          JsonObject(entry + ("resource" to repairResource(resource)))
-        }
-      }
-    return encode(JsonObject(bundle + ("entry" to JsonArray(repaired))))
+    return encode(repairResource(root))
   }
 
   /**
    * Repairs the invalid values kotlin-fhir rejects in [resource], and leaves the valid ones alone.
    *
+   * Resources nested in it, such as bundle entries and contained resources, are repaired first and
+   * on their own, by [repairNestedResources]. So one invalid entry leaves the rest of a bundle as
+   * the server sent it, and the parses below are of the smallest resource that holds the problem.
+   *
    * kotlin-fhir's errors don't say which field failed. So every candidate from [findRepairs] is
    * applied first, then each one is undone on its own, and stays undone when the resource still
    * parses without it. That costs one parse per candidate, paid only by a resource that failed.
+   *
+   * The repairs that are kept are logged, since the stored resource then differs from the server's.
    */
-  private fun repairResource(resource: JsonElement): JsonElement {
+  private fun repairResource(original: JsonElement): JsonElement {
+    val resource = repairNestedResources(original)
+    if (resource != original && parses(resource)) return resource
     val needed = findRepairs(resource, emptyList()).toMutableMap()
     val allApplied = applyRepairs(resource, emptyList(), needed)
     if (needed.isEmpty() || !parses(allApplied)) return allApplied
@@ -127,8 +120,45 @@ internal class KtorHttpService(
       val withoutThisOne = needed.filterKeys { it != path }
       if (parses(applyRepairs(resource, emptyList(), withoutThisOne))) needed.remove(path)
     }
+    KermitLogger.w {
+      "Repaired ${describe(resource)} from the server, which failed to parse. " +
+        needed.entries.joinToString("; ") { (path, repair) ->
+          val field = formatPath(path)
+          if (repair == null) "Removed $field" else "Cut the time off $field"
+        }
+    }
     return applyRepairs(resource, emptyList(), needed)
   }
+
+  /** Repairs each resource nested in [element] that fails to parse on its own. */
+  private fun repairNestedResources(element: JsonElement): JsonElement {
+    fun repairChild(child: JsonElement): JsonElement =
+      when {
+        !isResource(child) -> repairNestedResources(child)
+        parses(child) -> child
+        else -> repairResource(child)
+      }
+    return when (element) {
+      is JsonObject -> JsonObject(element.mapValues { (_, value) -> repairChild(value) })
+      is JsonArray -> JsonArray(element.map { repairChild(it) })
+      else -> element
+    }
+  }
+
+  private fun isResource(element: JsonElement): Boolean =
+    element is JsonObject && element["resourceType"] is JsonPrimitive
+
+  /** The resource as `Patient/p1`, or as much of that as it has. Values aren't logged. */
+  private fun describe(resource: JsonElement): String {
+    val fields = resource as? JsonObject
+    val type = (fields?.get("resourceType") as? JsonPrimitive)?.content ?: "a resource"
+    val id = (fields?.get("id") as? JsonPrimitive)?.content
+    return if (id == null) type else "$type/$id"
+  }
+
+  /** A path such as `name[0].text`. */
+  private fun formatPath(path: List<Any>): String =
+    path.joinToString("") { if (it is Int) "[$it]" else ".$it" }.removePrefix(".")
 
   private fun parses(resource: JsonElement): Boolean =
     runCatching { fhirJson.decodeFromString<Resource>(encode(resource)) }.isSuccess
@@ -137,7 +167,8 @@ internal class KtorHttpService(
     lenientJson.encodeToString(JsonElement.serializer(), element)
 
   /**
-   * Finds the values that may be what kotlin-fhir rejects, keyed by their path in [element]:
+   * Finds the values that may be what kotlin-fhir rejects, keyed by their path in [element].
+   * Resources nested in [element] are skipped, since [repairNestedResources] has repaired them.
    * 1. A dateTime in a field ending in `Date`, such as a birthDate with a time. The repair is the
    *    date alone.
    * 2. A narrative, which fails to parse when its status is missing. The repair is `null`, which
@@ -153,12 +184,16 @@ internal class KtorHttpService(
               key == "text" && looksLikeNarrative(value) -> put(valuePath, null)
               key.endsWith("Date") && looksLikeDateTime(value) ->
                 put(valuePath, JsonPrimitive((value as JsonPrimitive).content.take(DATE_LENGTH)))
-              else -> putAll(findRepairs(value, valuePath))
+              !isResource(value) -> putAll(findRepairs(value, valuePath))
             }
           }
         }
       is JsonArray ->
-        buildMap { element.forEachIndexed { i, value -> putAll(findRepairs(value, path + i)) } }
+        buildMap {
+          element.forEachIndexed { i, value ->
+            if (!isResource(value)) putAll(findRepairs(value, path + i))
+          }
+        }
       else -> emptyMap()
     }
 
