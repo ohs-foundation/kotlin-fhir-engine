@@ -35,8 +35,6 @@ internal class DownloaderImpl(
   private val dataSource: DataSource,
   private val downloadWorkManager: DownloadWorkManager,
 ) : Downloader {
-  private val resourceTypeList = ResourceType.entries.map { it.name }
-
   override suspend fun download(): Flow<DownloadState> = flow {
     var resourceTypeToDownload: ResourceType = ResourceType.Bundle
     // download count summary of all resources for progress i.e. <type, total, completed>
@@ -47,7 +45,7 @@ internal class DownloaderImpl(
     while (request != null) {
       val downloadState =
         try {
-          resourceTypeToDownload = request.toResourceType()
+          request.toResourceType()?.let { resourceTypeToDownload = it }
           downloadWorkManager.processResponse(dataSource.download(request)).toList().let {
             downloadedResourcesCount += it.size
             DownloadState.Success(it, totalResourcesToDownloadCount, downloadedResourcesCount)
@@ -63,10 +61,16 @@ internal class DownloaderImpl(
     }
   }
 
-  private fun DownloadRequest.toResourceType() =
+  /**
+   * Returns the resource type named last in the path of the request's URL, or null when the path
+   * names none, as in a link to the next page of a search.
+   */
+  private fun DownloadRequest.toResourceType(): ResourceType? =
     when (this) {
       is UrlDownloadRequest ->
-        ResourceType.valueOf(url.findAnyOf(resourceTypeList, ignoreCase = true)!!.second)
+        url.substringBefore('?').split('/').asReversed().firstNotNullOfOrNull { segment ->
+          ResourceType.entries.firstOrNull { it.name.equals(segment, ignoreCase = true) }
+        }
       is BundleDownloadRequest -> ResourceType.Bundle
     }
 
