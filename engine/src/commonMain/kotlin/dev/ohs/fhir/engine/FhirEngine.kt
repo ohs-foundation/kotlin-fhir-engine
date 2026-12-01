@@ -152,8 +152,11 @@ interface FhirEngine {
   @Throws(Exception::class) suspend fun count(search: Search): Long
 
   /**
-   * Returns the timestamp when data was last synchronized, or `null` if no synchronization has
-   * occurred yet.
+   * Returns the timestamp of the last synchronization attempt, or `null` if no synchronization has
+   * been attempted yet.
+   *
+   * The timestamp is updated when a synchronization finishes, whether it succeeded or failed, so it
+   * does not guarantee that the local data was up to date at that time.
    */
   @Throws(Exception::class) suspend fun getLastSyncTimeStamp(): OffsetDateTime?
 
