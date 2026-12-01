@@ -96,6 +96,20 @@ class FhirSynchronizerTest {
     }
 
   @Test
+  fun synchronize_downloadFails_stillSetsTheEngineLastSyncTimeStamp() =
+    runTest(UnconfinedTestDispatcher()) {
+      val engine = engineWithOnePatient()
+      val error = ResourceSyncException(ResourceType.Patient, "Download error")
+      val before = Clock.System.now()
+
+      val result = synchronizer(engine, downloader(DownloadState.Failure(error))).synchronize()
+
+      assertIs<SyncJobStatus.Failed>(result)
+      val lastSync = assertNotNull(engine.getLastSyncTimeStamp())
+      assertTrue(lastSync.dateTime.toInstant(lastSync.offset) >= before)
+    }
+
+  @Test
   fun synchronize_downloadFails_returnsFailed() =
     runTest(UnconfinedTestDispatcher()) {
       val error = ResourceSyncException(ResourceType.Patient, "Download error")
