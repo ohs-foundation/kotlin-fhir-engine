@@ -201,8 +201,23 @@ class KtorHttpServiceTest {
     val conditions = bundle.entry.map { it.resource as Condition }
 
     conditions.map { it.recordedDate?.value.toString() } shouldBe
-      listOf("2020-01-01T10:20:30Z", "2020-01-01", "2020-01-01T10:20:30Z")
+      listOf("2020-01-01T10:20:30Z", "2020-01-01T10:20:30Z", "2020-01-01T10:20:30Z")
     conditions.map { it.text != null } shouldBe listOf(true, false, true)
+  }
+
+  @Test
+  fun get_invalidResponse_keepsItsValidDateTimesAndNarratives() = runTest {
+    val narrative =
+      """{"status":"generated","div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Hi</div>"}"""
+    val json =
+      """{"resourceType":"Patient","id":"p1","text":$narrative,"birthDate":"2000-01-02T10:00:00Z","contained":[{"resourceType":"Condition","id":"c1","subject":{"reference":"#"},"recordedDate":"2020-01-01T10:20:30Z"}]}"""
+
+    val patient = respondingWith(json).get("Patient/p1", emptyMap()) as Patient
+
+    patient.birthDate?.value.toString() shouldBe "2000-01-02"
+    patient.text?.div?.value shouldContain "Hi"
+    (patient.contained.single() as Condition).recordedDate?.value.toString() shouldBe
+      "2020-01-01T10:20:30Z"
   }
 
   // Ktor's DefaultRequest drops the base URL path when it has no trailing slash, so the request
