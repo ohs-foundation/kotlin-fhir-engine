@@ -15,7 +15,6 @@
  */
 package dev.ohs.fhir.engine
 
-import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.async
@@ -25,13 +24,13 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.offsetAt
 import kotlinx.datetime.toLocalDateTime
 
-/** Formats an [Instant] as an ISO 8601 date-time string with timezone offset. */
-internal fun Instant.toTimeZoneString(): String {
-  val currentTimeZone = TimeZone.currentSystemDefault()
-  val localDateTime = this.toLocalDateTime(currentTimeZone)
-  return OffsetDateTime(localDateTime, offset = currentTimeZone.offsetAt(Clock.System.now()))
-    .toString()
-}
+/**
+ * Formats an [Instant] as an ISO 8601 date-time string with the offset [timeZone] has at that
+ * instant.
+ */
+internal fun Instant.toTimeZoneString(
+  timeZone: TimeZone = TimeZone.currentSystemDefault(),
+): String = OffsetDateTime(toLocalDateTime(timeZone), offset = timeZone.offsetAt(this)).toString()
 
 /** Returns true if given string matches ISO date format i.e. "yyyy-MM-dd", false otherwise. */
 internal fun isValidDateOnly(date: String): Boolean = Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(date)
