@@ -23,6 +23,7 @@ import dev.ohs.fhir.model.r4.HumanName
 import dev.ohs.fhir.model.r4.Patient
 import dev.ohs.fhir.model.r4.Resource
 import dev.ohs.fhir.model.r4.String as FhirR4String
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.collections.shouldNotContain
 import io.kotest.matchers.equals.shouldBeEqual
 import io.kotest.matchers.shouldBe
@@ -160,6 +161,27 @@ class KtorHttpServiceTest {
 
     patient.birthDate?.value.toString() shouldBe "2000-01-02"
     patient.text shouldBe null
+  }
+
+  @Test
+  fun get_birthDateWithTime_isRepaired() = runTest {
+    val json = """{"resourceType":"Patient","id":"p1","birthDate":"2000-01-02T10:00:00Z"}"""
+
+    val patient = respondingWith(json).get("Patient/p1", emptyMap()) as Patient
+
+    patient.birthDate?.value.toString() shouldBe "2000-01-02"
+  }
+
+  @Test
+  fun get_unrepairableResponse_throwsTheFirstError() = runTest {
+    val json =
+      """{"resourceType":"Patient","id":"p1","gender":"invalid","birthDate":"2000-01-02T10:00:00Z"}"""
+    val firstError = shouldThrow<Exception> { parser.decodeFromString<Resource>(json) }
+
+    val thrown = shouldThrow<Exception> { respondingWith(json).get("Patient/p1", emptyMap()) }
+
+    thrown.message shouldBe firstError.message
+    thrown.suppressedExceptions.size shouldBe 1
   }
 
   @Test

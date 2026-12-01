@@ -79,13 +79,19 @@ internal class KtorHttpService(
 
   /**
    * Parses a response, and only when that fails retries with [repair]. Sanitizing cuts every
-   * `...Date` field to a date, dateTime fields included, so valid data must skip it.
+   * `...Date` field to a date, dateTime fields included, so valid data must skip it. When the retry
+   * fails too, the first error is thrown, since it describes the response the server sent.
    */
   private fun decode(json: String): Resource =
     try {
       fhirJson.decodeFromString<Resource>(json)
-    } catch (_: Exception) {
-      fhirJson.decodeFromString<Resource>(repair(json))
+    } catch (original: Exception) {
+      try {
+        fhirJson.decodeFromString<Resource>(repair(json))
+      } catch (retry: Exception) {
+        original.addSuppressed(retry)
+        throw original
+      }
     }
 
   /**
