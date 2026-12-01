@@ -50,8 +50,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** Ktor implementation of the [FhirHttpService]. */
 internal class KtorHttpService(
@@ -77,46 +76,161 @@ internal class KtorHttpService(
   }
 
   /**
-   * Sanitizes JSON to work around bugs in the kotlin-fhir library (fhir-model beta):
-   * 1. Truncates DateTime values in date-only fields, e.g. birthDate, deceasedDate
-   *    (FhirDate.fromString() crash)
-   * 2. Strips "text" (Narrative) fields that cause NPE when status/div is missing
+   * Parses a response, and only when that fails retries with [repair]. When the retry fails too,
+   * the first error is thrown, since it describes the response the server sent.
    */
-  private fun sanitizeJson(json: String): String {
-    val sanitized =
-      json.replace(dateFieldWithTimeRegex) { match ->
-        "\"${match.groupValues[1]}\" : \"${match.groupValues[2]}\""
+  private fun decode(json: String): Resource =
+    try {
+      fhirJson.decodeFromString<Resource>(json)
+    } catch (original: Exception) {
+      try {
+        fhirJson.decodeFromString<Resource>(repair(json))
+      } catch (retry: Exception) {
+        original.addSuppressed(retry)
+        throw original
       }
-    return try {
-      val element = lenientJson.parseToJsonElement(sanitized)
-      lenientJson.encodeToString(JsonElement.serializer(), stripNarrativeText(element))
-    } catch (_: Exception) {
-      sanitized
+    }
+
+  /** Repairs a response that failed to parse. JSON that can't be read at all is left as it is. */
+  private fun repair(json: String): String {
+    val root = runCatching { lenientJson.parseToJsonElement(json) }.getOrNull() ?: return json
+    return encode(repairResource(root))
+  }
+
+  /**
+   * Repairs the invalid values kotlin-fhir rejects in [resource], and leaves the valid ones alone.
+   *
+   * Resources nested in it, such as bundle entries and contained resources, are repaired first and
+   * on their own, by [repairNestedResources]. So one invalid entry leaves the rest of a bundle as
+   * the server sent it, and the parses below are of the smallest resource that holds the problem.
+   *
+   * kotlin-fhir's errors don't say which field failed. So every candidate from [findRepairs] is
+   * applied first, then each one is undone on its own, and stays undone when the resource still
+   * parses without it. That costs one parse per candidate, paid only by a resource that failed.
+   *
+   * The repairs that are kept are logged, since the stored resource then differs from the server's.
+   */
+  private fun repairResource(original: JsonElement): JsonElement {
+    val resource = repairNestedResources(original)
+    if (resource != original && parses(resource)) return resource
+    val needed = findRepairs(resource, emptyList()).toMutableMap()
+    val allApplied = applyRepairs(resource, emptyList(), needed)
+    if (needed.isEmpty() || !parses(allApplied)) return allApplied
+    for (path in needed.keys.toList()) {
+      val withoutThisOne = needed.filterKeys { it != path }
+      if (parses(applyRepairs(resource, emptyList(), withoutThisOne))) needed.remove(path)
+    }
+    KermitLogger.w {
+      "Repaired ${describe(resource)} from the server, which failed to parse. " +
+        needed.entries.joinToString("; ") { (path, repair) ->
+          val field = formatPath(path)
+          if (repair == null) "Removed $field" else "Cut the time off $field"
+        }
+    }
+    return applyRepairs(resource, emptyList(), needed)
+  }
+
+  /** Repairs each resource nested in [element] that fails to parse on its own. */
+  private fun repairNestedResources(element: JsonElement): JsonElement {
+    fun repairChild(child: JsonElement): JsonElement =
+      when {
+        !isResource(child) -> repairNestedResources(child)
+        parses(child) -> child
+        else -> repairResource(child)
+      }
+    return when (element) {
+      is JsonObject -> JsonObject(element.mapValues { (_, value) -> repairChild(value) })
+      is JsonArray -> JsonArray(element.map { repairChild(it) })
+      else -> element
     }
   }
 
-  private fun stripNarrativeText(element: JsonElement): JsonElement =
+  private fun isResource(element: JsonElement): Boolean =
+    element is JsonObject && element["resourceType"] is JsonPrimitive
+
+  /** The resource as `Patient/p1`, or as much of that as it has. Values aren't logged. */
+  private fun describe(resource: JsonElement): String {
+    val fields = resource as? JsonObject
+    val type = (fields?.get("resourceType") as? JsonPrimitive)?.content ?: "a resource"
+    val id = (fields?.get("id") as? JsonPrimitive)?.content
+    return if (id == null) type else "$type/$id"
+  }
+
+  /** A path such as `name[0].text`. */
+  private fun formatPath(path: List<Any>): String =
+    path.joinToString("") { if (it is Int) "[$it]" else ".$it" }.removePrefix(".")
+
+  private fun parses(resource: JsonElement): Boolean =
+    runCatching { fhirJson.decodeFromString<Resource>(encode(resource)) }.isSuccess
+
+  private fun encode(element: JsonElement): String =
+    lenientJson.encodeToString(JsonElement.serializer(), element)
+
+  /**
+   * Finds the values that may be what kotlin-fhir rejects, keyed by their path in [element].
+   * Resources nested in [element] are skipped, since [repairNestedResources] has repaired them.
+   * 1. A dateTime in a field ending in `Date`, such as a birthDate with a time. The repair is the
+   *    date alone.
+   * 2. A narrative, which fails to parse when its status is missing. The repair is `null`, which
+   *    removes it.
+   */
+  private fun findRepairs(element: JsonElement, path: List<Any>): Map<List<Any>, JsonElement?> =
+    when (element) {
+      is JsonObject ->
+        buildMap {
+          for ((key, value) in element) {
+            val valuePath = path + key
+            when {
+              key == "text" && looksLikeNarrative(value) -> put(valuePath, null)
+              key.endsWith("Date") && looksLikeDateTime(value) ->
+                put(valuePath, JsonPrimitive((value as JsonPrimitive).content.take(DATE_LENGTH)))
+              !isResource(value) -> putAll(findRepairs(value, valuePath))
+            }
+          }
+        }
+      is JsonArray ->
+        buildMap {
+          element.forEachIndexed { i, value ->
+            if (!isResource(value)) putAll(findRepairs(value, path + i))
+          }
+        }
+      else -> emptyMap()
+    }
+
+  private fun applyRepairs(
+    element: JsonElement,
+    path: List<Any>,
+    repairs: Map<List<Any>, JsonElement?>,
+  ): JsonElement =
     when (element) {
       is JsonObject ->
         JsonObject(
-          element.jsonObject
-            .filterKeys { it != "text" || !looksLikeNarrative(element[it]) }
-            .mapValues { (_, v) -> stripNarrativeText(v) },
+          buildMap {
+            for ((key, value) in element) {
+              val valuePath = path + key
+              if (valuePath in repairs) {
+                repairs[valuePath]?.let { put(key, it) }
+              } else {
+                put(key, applyRepairs(value, valuePath, repairs))
+              }
+            }
+          },
         )
       is JsonArray ->
-        JsonArray(
-          element.jsonArray.map { stripNarrativeText(it) },
-        )
+        JsonArray(element.mapIndexed { i, value -> applyRepairs(value, path + i, repairs) })
       else -> element
     }
 
   private fun looksLikeNarrative(element: JsonElement?): Boolean =
     element is JsonObject && element.containsKey("div")
 
+  private fun looksLikeDateTime(element: JsonElement): Boolean =
+    element is JsonPrimitive && element.isString && dateTimeRegex.matches(element.content)
+
   override suspend fun get(path: String, headers: Map<String, String>): Resource {
     val json: String =
       client.get(path) { headers { headers.forEach { (k, v) -> append(k, v) } } }.body()
-    return fhirJson.decodeFromString<Resource>(sanitizeJson(json))
+    return decode(json)
   }
 
   override suspend fun post(
@@ -132,7 +246,7 @@ internal class KtorHttpService(
           setUploadBody(body)
         }
         .body()
-    return fhirJson.decodeFromString<Resource>(sanitizeJson(json))
+    return decode(json)
   }
 
   override suspend fun put(
@@ -148,7 +262,7 @@ internal class KtorHttpService(
           setUploadBody(body)
         }
         .body()
-    return fhirJson.decodeFromString<Resource>(sanitizeJson(json))
+    return decode(json)
   }
 
   override suspend fun patch(
@@ -165,7 +279,7 @@ internal class KtorHttpService(
           setUploadBody(body)
         }
         .body()
-    return fhirJson.decodeFromString<Resource>(sanitizeJson(json))
+    return decode(json)
   }
 
   /**
@@ -192,7 +306,7 @@ internal class KtorHttpService(
   override suspend fun delete(path: String, headers: Map<String, String>): Resource {
     val json: String =
       client.delete(path) { headers { headers.forEach { (k, v) -> append(k, v) } } }.body()
-    return fhirJson.decodeFromString<Resource>(sanitizeJson(json))
+    return decode(json)
   }
 
   companion object {
@@ -201,11 +315,11 @@ internal class KtorHttpService(
       isLenient = true
     }
 
-    /**
-     * Matches FHIR date-only fields (any field name ending in "Date") that incorrectly contain
-     * DateTime values.
-     */
-    private val dateFieldWithTimeRegex = Regex(""""(\w*Date)"\s*:\s*"(\d{4}-\d{2}-\d{2})T[^"]*"""")
+    /** A date followed by a time, such as `2000-01-02T10:00:00Z`. */
+    private val dateTimeRegex = Regex("""\d{4}-\d{2}-\d{2}T.*""")
+
+    /** The length of the date at the start of a dateTime, `yyyy-MM-dd`. */
+    private const val DATE_LENGTH = 10
 
     fun builder(baseUrl: String, networkConfiguration: NetworkConfiguration) =
       Builder(baseUrl, networkConfiguration)

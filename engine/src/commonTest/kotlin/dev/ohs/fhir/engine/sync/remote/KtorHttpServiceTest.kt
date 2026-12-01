@@ -15,13 +15,19 @@
  */
 package dev.ohs.fhir.engine.sync.remote
 
+import co.touchlab.kermit.LogWriter
+import co.touchlab.kermit.Logger
+import co.touchlab.kermit.Severity
 import dev.ohs.fhir.engine.NetworkConfiguration
 import dev.ohs.fhir.model.r4.Bundle
+import dev.ohs.fhir.model.r4.Condition
 import dev.ohs.fhir.model.r4.Enumeration
 import dev.ohs.fhir.model.r4.HumanName
+import dev.ohs.fhir.model.r4.OperationOutcome
 import dev.ohs.fhir.model.r4.Patient
 import dev.ohs.fhir.model.r4.Resource
 import dev.ohs.fhir.model.r4.String as FhirR4String
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.collections.shouldNotContain
 import io.kotest.matchers.equals.shouldBeEqual
 import io.kotest.matchers.shouldBe
@@ -137,6 +143,142 @@ class KtorHttpServiceTest {
     httpService.post("", request, emptyMap())
 
     requestData!!.url.encodedPath.shouldBeEqual("/fhir/")
+  }
+
+  @Test
+  fun get_validResponse_keepsDateTimesAndNarratives() = runTest {
+    val json =
+      """{"resourceType":"Condition","id":"c1","subject":{"reference":"Patient/p1"},"recordedDate":"2020-01-01T10:20:30Z","text":{"status":"generated","div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Flu</div>"}}"""
+
+    val condition = respondingWith(json).get("Condition/c1", emptyMap()) as Condition
+
+    condition.recordedDate?.value.toString() shouldBe "2020-01-01T10:20:30Z"
+    condition.text?.div?.value shouldContain "Flu"
+  }
+
+  @Test
+  fun get_invalidResponse_isRepaired() = runTest {
+    val json =
+      """{"resourceType":"Patient","id":"p1","birthDate":"2000-01-02T10:00:00Z","text":{"div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Hi</div>"}}"""
+
+    val patient = respondingWith(json).get("Patient/p1", emptyMap()) as Patient
+
+    patient.birthDate?.value.toString() shouldBe "2000-01-02"
+    patient.text shouldBe null
+  }
+
+  @Test
+  fun get_birthDateWithTime_isRepaired() = runTest {
+    val json = """{"resourceType":"Patient","id":"p1","birthDate":"2000-01-02T10:00:00Z"}"""
+
+    val patient = respondingWith(json).get("Patient/p1", emptyMap()) as Patient
+
+    patient.birthDate?.value.toString() shouldBe "2000-01-02"
+  }
+
+  @Test
+  fun get_unrepairableResponse_throwsTheFirstError() = runTest {
+    val json =
+      """{"resourceType":"Patient","id":"p1","gender":"invalid","birthDate":"2000-01-02T10:00:00Z"}"""
+    val firstError = shouldThrow<Exception> { parser.decodeFromString<Resource>(json) }
+
+    val thrown = shouldThrow<Exception> { respondingWith(json).get("Patient/p1", emptyMap()) }
+
+    thrown.message shouldBe firstError.message
+    thrown.suppressedExceptions.size shouldBe 1
+  }
+
+  @Test
+  fun get_invalidResponse_logsWhatWasRepaired() = runTest {
+    val json =
+      """{"resourceType":"Patient","id":"p1","birthDate":"2000-01-02T10:00:00Z","contained":[{"resourceType":"Condition","id":"c1","subject":{"reference":"#"},"recordedDate":"2020-01-01T10:20:30Z","text":{"div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Flu</div>"}}]}"""
+    val warnings = mutableListOf<String>()
+    val writer =
+      object : LogWriter() {
+        override fun log(severity: Severity, message: String, tag: String, throwable: Throwable?) {
+          if (severity == Severity.Warn) warnings.add(message)
+        }
+      }
+    Logger.addLogWriter(writer)
+    try {
+      respondingWith(json).get("Patient/p1", emptyMap())
+    } finally {
+      Logger.setLogWriters(Logger.config.logWriterList - writer)
+    }
+
+    warnings shouldBe
+      listOf(
+        "Repaired Condition/c1 from the server, which failed to parse. Removed text",
+        "Repaired Patient/p1 from the server, which failed to parse. Cut the time off birthDate",
+      )
+  }
+
+  @Test
+  fun get_bundleInsideABundle_repairsOnlyTheInvalidResource() = runTest {
+    fun condition(id: String, text: String) =
+      """{"resource":{"resourceType":"Condition","id":"$id","subject":{"reference":"Patient/p1"},"recordedDate":"2020-01-01T10:20:30Z","text":$text}}"""
+    val valid =
+      """{"status":"generated","div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Flu</div>"}"""
+    val noStatus = """{"div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Flu</div>"}"""
+    val inner =
+      """{"resourceType":"Bundle","id":"inner","type":"collection","entry":[${condition("c1", valid)},${condition("c2", noStatus)}]}"""
+    val json = """{"resourceType":"Bundle","type":"searchset","entry":[{"resource":$inner}]}"""
+
+    val bundle = respondingWith(json).get("Bundle", emptyMap()) as Bundle
+    val conditions =
+      (bundle.entry.single().resource as Bundle).entry.map { it.resource as Condition }
+
+    conditions.map { it.recordedDate?.value.toString() } shouldBe
+      listOf("2020-01-01T10:20:30Z", "2020-01-01T10:20:30Z")
+    conditions.map { it.text != null } shouldBe listOf(true, false)
+  }
+
+  @Test
+  fun get_bundleWithInvalidResponseOutcome_isRepaired() = runTest {
+    val json =
+      """{"resourceType":"Bundle","type":"transaction-response","entry":[{"response":{"status":"201 Created","outcome":{"resourceType":"OperationOutcome","text":{"div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Created</div>"},"issue":[{"severity":"information","code":"informational"}]}}}]}"""
+
+    val bundle = respondingWith(json).get("", emptyMap()) as Bundle
+
+    val outcome = bundle.entry.single().response?.outcome as OperationOutcome
+    outcome.text shouldBe null
+    outcome.issue.size shouldBe 1
+  }
+
+  @Test
+  fun get_bundleWithOneInvalidEntry_repairsOnlyThatEntry() = runTest {
+    fun condition(id: String, text: String) =
+      """{"resource":{"resourceType":"Condition","id":"$id","subject":{"reference":"Patient/p1"},"recordedDate":"2020-01-01T10:20:30Z","text":$text}}"""
+    val valid =
+      """{"status":"generated","div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Flu</div>"}"""
+    val noStatus = """{"div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Flu</div>"}"""
+    val json =
+      """{"resourceType":"Bundle","type":"searchset","entry":[""" +
+        listOf(condition("c1", valid), condition("c2", noStatus), condition("c3", valid))
+          .joinToString(",") +
+        "]}"
+
+    val bundle = respondingWith(json).get("Condition", emptyMap()) as Bundle
+    val conditions = bundle.entry.map { it.resource as Condition }
+
+    conditions.map { it.recordedDate?.value.toString() } shouldBe
+      listOf("2020-01-01T10:20:30Z", "2020-01-01T10:20:30Z", "2020-01-01T10:20:30Z")
+    conditions.map { it.text != null } shouldBe listOf(true, false, true)
+  }
+
+  @Test
+  fun get_invalidResponse_keepsItsValidDateTimesAndNarratives() = runTest {
+    val narrative =
+      """{"status":"generated","div":"<div xmlns=\"http://www.w3.org/1999/xhtml\">Hi</div>"}"""
+    val json =
+      """{"resourceType":"Patient","id":"p1","text":$narrative,"birthDate":"2000-01-02T10:00:00Z","contained":[{"resourceType":"Condition","id":"c1","subject":{"reference":"#"},"recordedDate":"2020-01-01T10:20:30Z"}]}"""
+
+    val patient = respondingWith(json).get("Patient/p1", emptyMap()) as Patient
+
+    patient.birthDate?.value.toString() shouldBe "2000-01-02"
+    patient.text?.div?.value shouldContain "Hi"
+    (patient.contained.single() as Condition).recordedDate?.value.toString() shouldBe
+      "2020-01-01T10:20:30Z"
   }
 
   // Ktor's DefaultRequest drops the base URL path when it has no trailing slash, so the request
@@ -336,4 +478,8 @@ class KtorHttpServiceTest {
             respondOk(parser.encodeToString(Patient(id = "patient-1")))
           },
       )
+
+  private fun respondingWith(json: String) =
+    KtorHttpService.Builder("/", NetworkConfiguration())
+      .build(engine = MockEngine { respondOk(json) })
 }
