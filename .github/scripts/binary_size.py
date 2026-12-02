@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure the binary size of each published module and render it as Markdown.
 
-`measure` reads the manifests that binary-size.init.gradle writes and outputs JSON. `render`
+`measure` reads the manifests that binary-size.init.gradle.kts writes and outputs JSON. `render`
 compares a head report with an optional base report for a pull request comment.
 
 Usage: binary_size.py measure --root <dir> --output <file> [--skip-android]
@@ -98,7 +98,7 @@ def measure_jar(path: str, dependencies: list[dict]) -> dict:
             if info.filename.endswith(".class"):
                 classes += 1
                 class_bytes += info.file_size
-    native: dict[str, int] = {}
+    native = native_libs_in_zip(path)
     for dependency in dependencies:
         if dependency["file"].endswith(".jar") and os.path.isfile(dependency["file"]):
             add_sizes(native, native_libs_in_zip(dependency["file"]))
@@ -110,8 +110,15 @@ def measure_jar(path: str, dependencies: list[dict]) -> dict:
     }
 
 
+def build_tools_version(d8_jar: str) -> tuple[list[int], bool]:
+    """Orders build-tools by version number, a release candidate below its release."""
+    name = pathlib.Path(d8_jar).parent.parent.name
+    release, _, candidate = name.partition("-")
+    return [int(n) for n in re.findall(r"\d+", release)], not candidate
+
+
 def find_android_sdk() -> tuple[str | None, str | None]:
-    """d8.jar (which contains D8 and R8) and the newest android.jar."""
+    """The newest d8.jar (which contains D8 and R8) and the newest android.jar."""
     candidates = [
         os.environ.get("ANDROID_HOME"),
         os.environ.get("ANDROID_SDK_ROOT"),
@@ -120,7 +127,8 @@ def find_android_sdk() -> tuple[str | None, str | None]:
         "/usr/local/lib/android/sdk",
     ]
     for sdk in filter(None, candidates):
-        d8 = sorted(glob.glob(os.path.join(sdk, "build-tools", "*", "lib", "d8.jar")))
+        d8 = sorted(glob.glob(os.path.join(sdk, "build-tools", "*", "lib", "d8.jar")),
+                    key=build_tools_version)
         platforms = sorted(
             glob.glob(os.path.join(sdk, "platforms", "android-*", "android.jar")),
             key=lambda p: [int(n) for n in re.findall(r"\d+", pathlib.Path(p).parent.name)],
@@ -224,8 +232,13 @@ def measure_android(aar: str, namespace: str | None, dependencies: list[dict],
                     jars.append(path)
             if namespace:
                 result["r8"] = run_r8(jars, rules, namespace, d8, android_jar, directory)
-        except subprocess.CalledProcessError as error:
-            print(f"D8/R8 failed: {error.stderr.decode()[-2000:]}", file=sys.stderr)
+        # A missing java, an unreadable archive or a truncated DEX fails these metrics only.
+        except (subprocess.CalledProcessError, OSError, zipfile.BadZipFile, struct.error) as error:
+            output = error.stderr.decode()[-2000:] if isinstance(
+                error, subprocess.CalledProcessError) else repr(error)
+            print(f"D8/R8 failed: {output}", file=sys.stderr)
+            # Recorded so the table says the metric failed, not that it was removed.
+            result["failed"] = [tool for tool in ("d8", "r8") if tool not in result]
     return result
 
 
@@ -244,8 +257,8 @@ def measure_files(paths: list[str], module_prefix: str | None = None) -> dict:
     return result
 
 
-def measure_web(directories: dict[str, str], root_build_dir: str, root_name: str,
-                name: str) -> dict:
+def measure_web(directories: dict[str, str], root_build_dir: str,
+                js_module_name: str | None) -> dict:
     # The output holds the module and every Kotlin dependency it links. Wasm links them into one
     # binary, so only JS has a module-only share.
     web: dict = {}
@@ -254,11 +267,22 @@ def measure_web(directories: dict[str, str], root_build_dir: str, root_name: str
         files = sorted(p for p in glob.glob(os.path.join(directory, "**", "*"), recursive=True)
                        if os.path.isfile(p) and p.endswith(extensions.get(target, ())))
         if files:
-            prefix = f"{root_name}-{name}." if target == "js" else None
+            prefix = f"{js_module_name}." if target == "js" and js_module_name else None
             web[target] = measure_files(files, prefix)
-    worker = [os.path.join(root_build_dir, "js", "node_modules", f) for f in SQLITE_WORKER_FILES]
-    if all(os.path.isfile(f) for f in worker):
-        web["sqlite_worker"] = measure_files(worker)
+    if not directories:
+        return web
+    # No file at all means the module does not load the worker. Some but not all means the package
+    # layout changed, which is recorded so the table says failed, not removed.
+    for kind in ("js", "wasm"):
+        worker = [os.path.join(root_build_dir, kind, "node_modules", f) for f in SQLITE_WORKER_FILES]
+        missing = [f for f in worker if not os.path.isfile(f)]
+        if not missing:
+            web["sqlite_worker"] = measure_files(worker)
+            break
+        if len(missing) < len(worker):
+            print(f"SQLite worker files missing: {missing}", file=sys.stderr)
+            web["failed"] = ["sqlite_worker"]
+            break
     return web
 
 
@@ -274,29 +298,38 @@ def summarize_dependencies(entries: list[dict]) -> dict:
     }
 
 
-def measure(root: str, skip_android: bool) -> dict:
-    root_name = pathlib.Path(root).resolve().name
-    settings = pathlib.Path(root, "settings.gradle.kts")
-    if settings.is_file():
-        if match := re.search(r'rootProject\.name\s*=\s*"([^"]+)"', settings.read_text()):
-            root_name = match.group(1)
+def find_manifests(root: str) -> list[str]:
+    """The manifests of the build at root, leaving out any other build checked out inside it."""
+    manifests = []
+    for directory, subdirectories, _ in os.walk(root):
+        if directory != root and any(os.path.isfile(os.path.join(directory, name))
+                                     for name in ("settings.gradle.kts", "settings.gradle")):
+            subdirectories.clear()
+            continue
+        manifest = os.path.join(directory, "build", "binary-size", "manifest.json")
+        if os.path.isfile(manifest):
+            manifests.append(manifest)
+        subdirectories[:] = [name for name in subdirectories
+                             if name != "build" and not name.startswith(".")]
+    return sorted(manifests)
 
+
+def measure(root: str, skip_android: bool) -> dict:
     report: dict = {"modules": {}}
-    for manifest_path in sorted(glob.glob(os.path.join(root, "**", "build", "binary-size",
-                                                       "manifest.json"), recursive=True)):
+    for manifest_path in find_manifests(root):
         manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
         dependencies = manifest.get("dependencies", {})
         module: dict = {
             "dependencies": {t: summarize_dependencies(e) for t, e in dependencies.items()},
         }
+        # The manifest lists what was just built, so a missing artifact is an error.
         for target, jar in manifest.get("jvm", {}).items():
-            if os.path.isfile(jar):
-                module.setdefault("jvm", {})[target] = measure_jar(jar, dependencies.get(target, []))
-        if (aar := manifest.get("android")) and os.path.isfile(aar):
+            module.setdefault("jvm", {})[target] = measure_jar(jar, dependencies.get(target, []))
+        if aar := manifest.get("android"):
             module["android"] = measure_android(aar, manifest.get("namespace"),
                                                 dependencies.get("android", []), skip_android)
-        if web := measure_web(manifest.get("web", {}), manifest["rootBuildDir"], root_name,
-                              manifest["name"]):
+        if web := measure_web(manifest.get("web", {}), manifest["rootBuildDir"],
+                              manifest.get("jsModuleName")):
             module["web"] = web
         report["modules"][manifest["project"]] = module
     return report
@@ -346,65 +379,81 @@ def marker(head: int | None, base: int | None) -> str:
 
 
 def safe(text: object) -> str:
-    return str(text) if SAFE_TEXT.match(str(text or "")) else "?"
+    return str(text) if SAFE_TEXT.fullmatch(str(text or "")) else "?"
 
 
-def metric_rows(module: dict) -> list[tuple[str, int | None, str]]:
-    """(label, value, unit) for every metric of a module, in display order."""
-    rows: list[tuple[str, int | None, str]] = []
+def metric_rows(module: dict) -> list[tuple[str, int | None, str, bool]]:
+    """(label, value, unit, failed) for every metric of a module, in display order."""
+    rows: list[tuple[str, int | None, str, bool]] = []
+
+    def add(label: str, value: int | None, unit: str = "bytes", failed: bool = False) -> None:
+        rows.append((label, value, unit, failed))
+
     android = module.get("android", {})
     if android:
-        rows.append(("Android: R8 release DEX incl. dependencies", android.get("r8", {}).get("dex_bytes"), "bytes"))
+        failed = android.get("failed", [])
+        r8, d8 = android.get("r8", {}), android.get("d8", {})
+        add("Android: R8 release DEX incl. dependencies", r8.get("dex_bytes"), failed="r8" in failed)
         for abi, size in android.get("native_libs", {}).items():
-            rows.append((f"Android: native libraries ({safe(abi)})", size, "bytes"))
-        rows.append(("Android: assets incl. dependencies", android.get("assets_bytes"), "bytes"))
-        rows.append(("Android: AAR", android.get("aar_bytes"), "bytes"))
-        rows.append(("Android: D8 DEX (module only)", android.get("d8", {}).get("dex_bytes"), "bytes"))
-        rows.append(("Android: D8 method count (module only)", android.get("d8", {}).get("methods"), "count"))
+            add(f"Android: native libraries ({safe(abi)})", size)
+        add("Android: assets incl. dependencies", android.get("assets_bytes"))
+        add("Android: AAR", android.get("aar_bytes"))
+        add("Android: D8 DEX (module only)", d8.get("dex_bytes"), failed="d8" in failed)
+        add("Android: D8 method count (module only)", d8.get("methods"), "count", "d8" in failed)
     for target, jar in module.get("jvm", {}).items():
         label = safe(target)
-        rows.append((f"JVM ({label}): JAR", jar.get("jar_bytes"), "bytes"))
+        add(f"JVM ({label}): JAR", jar.get("jar_bytes"))
         for system, size in jar.get("native_libs", {}).items():
-            rows.append((f"JVM ({label}): native libraries ({safe(system)})", size, "bytes"))
+            add(f"JVM ({label}): native libraries ({safe(system)})", size)
     web = module.get("web", {})
     if "js" in web:
-        rows.append(("JS: total (gzip)", web["js"].get("gzip_bytes"), "bytes"))
-        rows.append(("JS: module only (gzip)", web["js"].get("module_gzip_bytes"), "bytes"))
+        add("JS: total (gzip)", web["js"].get("gzip_bytes"))
+        add("JS: module only (gzip)", web["js"].get("module_gzip_bytes"))
     if "wasmJs" in web:
-        rows.append(("Wasm: total (gzip)", web["wasmJs"].get("gzip_bytes"), "bytes"))
-    if "sqlite_worker" in web:
-        rows.append(("Web: SQLite Wasm worker (gzip)", web["sqlite_worker"].get("gzip_bytes"), "bytes"))
+        add("Wasm: total (gzip)", web["wasmJs"].get("gzip_bytes"))
+    if "sqlite_worker" in web or "sqlite_worker" in web.get("failed", []):
+        add("Web: SQLite Wasm worker (gzip)", web.get("sqlite_worker", {}).get("gzip_bytes"),
+            failed="sqlite_worker" in web.get("failed", []))
     for target, summary in module.get("dependencies", {}).items():
-        rows.append((f"Runtime dependencies ({safe(target)})", summary.get("bytes"), "bytes"))
+        add(f"Runtime dependencies ({safe(target)})", summary.get("bytes"))
     return rows
 
 
 def compare_rows(head: dict, base: dict | None) -> list[dict]:
-    head_rows = {label: (value, unit) for label, value, unit in metric_rows(head)}
-    base_rows = {label: (value, unit) for label, value, unit in metric_rows(base or {})}
+    head_rows = {label: rest for label, *rest in metric_rows(head)}
+    base_rows = {label: rest for label, *rest in metric_rows(base or {})}
     labels = list(head_rows) + [label for label in base_rows if label not in head_rows]
     rows = []
     for label in labels:
-        value, unit = head_rows.get(label, (None, base_rows.get(label, (None, "bytes"))[1]))
-        before = base_rows.get(label, (None, unit))[0]
-        if value is None and before is None:
+        before, base_unit, base_failed = base_rows.get(label, (None, "bytes", False))
+        value, unit, failed = head_rows.get(label, (None, base_unit, False))
+        if value is None and before is None and not (failed or base_failed):
             continue
+        # A failed measurement on either side leaves nothing to compare.
+        changed = (base is not None and not (failed or base_failed)
+                   and is_changed(value, before, unit))
         rows.append({"label": label, "unit": unit, "head": value, "base": before,
-                     "changed": base is not None and is_changed(value, before, unit)})
+                     "failed": failed, "base_failed": base_failed, "changed": changed})
     return rows
 
 
 def table(rows: list[dict], with_base: bool, bold: bool = False) -> list[str]:
     if not with_base:
         return ["| Metric | Size |", "|---|---:|"] + [
-            f"| {r['label']} | {fmt_value(r['head'], r['unit'])} |" for r in rows
+            f"| {r['label']} | {'failed' if r['failed'] else fmt_value(r['head'], r['unit'])} |"
+            for r in rows
         ]
     lines = ["| Metric | Size | Base | Change |", "|---|---:|---:|---:|"]
     for r in rows:
-        size, change = fmt_value(r["head"], r["unit"]), fmt_change(r["head"], r["base"], r["unit"])
+        size = "failed" if r["failed"] else fmt_value(r["head"], r["unit"])
+        before = "failed" if r["base_failed"] else fmt_value(r["base"], r["unit"])
+        if r["failed"] or r["base_failed"]:
+            change, sign = "not compared", "⚠️"
+        else:
+            change, sign = fmt_change(r["head"], r["base"], r["unit"]), marker(r["head"], r["base"])
         if bold:
-            size, change = f"**{size}**", f"{marker(r['head'], r['base'])} **{change}**"
-        lines.append(f"| {r['label']} | {size} | {fmt_value(r['base'], r['unit'])} | {change} |")
+            size, change = f"**{size}**", f"{sign} **{change}**"
+        lines.append(f"| {r['label']} | {size} | {before} | {change} |")
     return lines
 
 
@@ -447,9 +496,12 @@ def largest_dependencies(module: dict) -> list[str]:
 
 def overview(rows: list[dict]) -> str:
     changed = [r for r in rows if r["changed"]]
+    failed = [r for r in rows if r["failed"]]
+    noun = "metric" if len(failed) == 1 else "metrics"
+    warning = f" ⚠️ **{len(failed)} {noun} could not be measured.**" if failed else ""
     if not changed:
-        return "**No size changes.**"
-    text = f"**{len(changed)} of {len(rows)} metrics changed.**"
+        return "**No size changes.**" + warning
+    text = f"**{len(changed)} of {len(rows)} metrics changed.**" + warning
     sized = [r for r in changed if r["unit"] == "bytes" and r["head"] is not None and r["base"] is not None]
     if sized:
         top = max(sized, key=lambda r: abs(r["head"] - r["base"]))
@@ -460,38 +512,45 @@ def overview(rows: list[dict]) -> str:
 
 def render(head: dict, base: dict | None, marker_comment: str, base_sha: str | None,
            head_sha: str | None, repository: str | None) -> str:
-    modules = head.get("modules", {})
-    compared = {name: compare_rows(module, base.get("modules", {}).get(name, {}) if base else None)
+    base_modules = base.get("modules", {}) if base else {}
+    # A module only the base has is shown too, with every metric removed.
+    modules = {**head.get("modules", {}),
+               **{name: {} for name in base_modules if name not in head.get("modules", {})}}
+    compared = {name: compare_rows(module, base_modules.get(name, {}) if base else None)
                 for name, module in modules.items()}
     lines = [marker_comment, "## Binary size", ""]
     if base is None:
         lines += ["_No base report; showing absolute sizes only._", ""]
     else:
         source = "the base branch"
-        if base_sha and SHA.match(base_sha) and repository and SAFE_TEXT.match(repository.replace("/", "-")):
+        if (base_sha and SHA.fullmatch(base_sha) and repository
+                and SAFE_TEXT.fullmatch(repository.replace("/", "-"))):
             source = f"[`{base_sha[:10]}`](https://github.com/{repository}/commit/{base_sha})"
         all_rows = [r for rows in compared.values() for r in rows]
         lines += [f"Compared with {source}. {overview(all_rows)}", ""]
 
     for name, module in modules.items():
         rows = compared[name]
-        lines += [f"### `{safe(name)}`", ""]
+        removed = name not in head.get("modules", {})
+        lines += [f"### `{safe(name)}`" + (" (removed)" if removed else ""), ""]
         if base is None:
             lines += table(rows, with_base=False) + [""]
         else:
-            changed = [r for r in rows if r["changed"]]
-            unchanged = [r for r in rows if not r["changed"]]
+            changed = [r for r in rows if r["changed"] or r["failed"]]
+            unchanged = [r for r in rows if not (r["changed"] or r["failed"])]
             if changed:
                 lines += table(changed, with_base=True, bold=True) + [""]
             if unchanged:
                 summary = "All metrics" if not changed else "No significant change"
                 lines += details(f"{summary} ({len(unchanged)})", table(unchanged, with_base=True))
-            lines += dependency_changes(module, base.get("modules", {}).get(name, {}))
+            if not removed:
+                lines += dependency_changes(module, base_modules.get(name, {}))
         lines += largest_dependencies(module)
 
-    lines.append("<sub>The R8 estimate keeps the whole public API, so it is an upper bound. "
+    lines.append("<sub>The R8 estimate keeps the whole public API, and the JS and Wasm sizes are "
+                 "development builds with no dead-code elimination, so all three are upper bounds. "
                  "Sizes are uncompressed unless marked gzip.</sub>")
-    if head_sha and SHA.match(head_sha):
+    if head_sha and SHA.fullmatch(head_sha):
         lines += ["", f"<sub>Head {head_sha[:10]}</sub>"]
     return "\n".join(lines) + "\n"
 

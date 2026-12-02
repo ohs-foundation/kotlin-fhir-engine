@@ -396,7 +396,7 @@ jobs:
           path: reports/
 
   # On a pull request, base and head build in this one job, so the comment compares the pull request
-  # with the commit it is based on. See docs/binary-size.md.
+  # with the commit it is based on.
   binary-size:
     name: Binary size
     runs-on: ubuntu-latest
@@ -406,7 +406,10 @@ jobs:
       pull-requests: read
 
     steps:
+      # Two commits deep, so the merge commit's first parent can be resolved.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       # Empty when the pull request changes nothing that is built into the engine.
       - name: Check what changed
@@ -420,8 +423,11 @@ jobs:
             echo "measure=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # The head is the pull request merged into the base branch as it is now. Its first parent
+          # is that base; the event's base.sha can be an older commit.
+          echo "base=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
           if gh pr diff "$PR" --repo "$GITHUB_REPOSITORY" --name-only > changed-files.txt \
-              && ! grep -qE '^(engine/|buildSrc/|gradle/|build\.gradle\.kts|settings\.gradle\.kts|gradle\.properties|\.github/scripts/binary)' changed-files.txt; then
+              && ! grep -qE '^(engine/|buildSrc/|gradle/|kotlin-js-store/|gradlew|build\.gradle\.kts|settings\.gradle\.kts|gradle\.properties|\.github/scripts/binary|\.github/workflows/ci\.yml)' changed-files.txt; then
             echo "measure=false" >> "$GITHUB_OUTPUT"
             touch reports/skipped.txt
           else
@@ -460,7 +466,7 @@ jobs:
         if: github.event_name == 'pull_request' && steps.scope.outputs.measure == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ steps.scope.outputs.base }}
           path: base
 
       # The head's init script, so a base without it is still measured.
@@ -469,11 +475,11 @@ jobs:
         if: github.event_name == 'pull_request' && steps.scope.outputs.measure == 'true'
         continue-on-error: true
         working-directory: base
-        run: ./gradlew --init-script "$GITHUB_WORKSPACE/.github/scripts/binary-size.init.gradle" binarySizeArtifacts "-Pkotlin.daemon.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
+        run: ./gradlew --init-script "$GITHUB_WORKSPACE/.github/scripts/binary-size.init.gradle.kts" binarySizeArtifacts "-Pkotlin.daemon.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
 
       - name: Build the head
         if: steps.scope.outputs.measure == 'true'
-        run: ./gradlew --init-script .github/scripts/binary-size.init.gradle binarySizeArtifacts "-Pkotlin.daemon.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
+        run: ./gradlew --init-script .github/scripts/binary-size.init.gradle.kts binarySizeArtifacts "-Pkotlin.daemon.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g"
 
       - name: Measure
         if: steps.scope.outputs.measure == 'true'
@@ -489,7 +495,7 @@ jobs:
         if: always() && github.event_name == 'pull_request'
         run: |
           echo "${{ github.event.number }}" > reports/pr-number.txt
-          echo "${{ github.event.pull_request.base.sha }}" > reports/base-sha.txt
+          echo "${{ steps.scope.outputs.base }}" > reports/base-sha.txt
 
       - name: Write the job summary
         if: always() && steps.scope.outputs.measure == 'true'
