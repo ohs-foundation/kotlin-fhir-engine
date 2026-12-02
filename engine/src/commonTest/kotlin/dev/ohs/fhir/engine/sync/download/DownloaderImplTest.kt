@@ -33,8 +33,10 @@ import dev.ohs.fhir.model.r4.Resource
 import dev.ohs.fhir.model.r4.String as FhirR4String
 import dev.ohs.fhir.model.r4.Uri
 import dev.ohs.fhir.model.r4.terminologies.ResourceType
+import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.nulls.shouldNotBeNull
+import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import kotlin.test.Ignore
 import kotlin.test.Test
@@ -318,6 +320,146 @@ class DownloaderImplTest {
 
     failure.syncError.exceptionStacktrace.shouldNotBeNull() shouldContain "IllegalStateException"
   }
+
+  @Test
+  fun downloaderShouldReportAFailedRequestForTheResourceTypeInItsPath() = runTest {
+    val downloader =
+      DownloaderImpl(
+        failingDataSource,
+        TestDownloadWorkManager(
+          listOf(DownloadRequest.of("MedicationRequest?_sort=_lastUpdated&_bundletype=searchset")),
+        ),
+      )
+
+    val failure = downloader.download().toList().filterIsInstance<DownloadState.Failure>().single()
+
+    failure.syncError.resourceType shouldBe ResourceType.MedicationRequest
+  }
+
+  @Test
+  fun downloaderShouldReportAFailedRequestForTheLastResourceTypeInItsPath() = runTest {
+    val downloader =
+      DownloaderImpl(
+        failingDataSource,
+        TestDownloadWorkManager(listOf(DownloadRequest.of("Patient/123/Observation?code=x"))),
+      )
+
+    val failure = downloader.download().toList().filterIsInstance<DownloadState.Failure>().single()
+
+    failure.syncError.resourceType shouldBe ResourceType.Observation
+  }
+
+  @Test
+  fun downloaderShouldReportAFailedNextPageForTheResourceTypeOfTheSearch() = runTest {
+    val nextPage = "http://server/fhir?_getpages=1&_getpagesoffset=2&_count=2&_bundletype=searchset"
+    val testDataSource =
+      object : DataSource {
+        override suspend fun download(downloadRequest: DownloadRequest): Resource =
+          if ((downloadRequest as UrlDownloadRequest).url == nextPage) {
+            throw IllegalStateException("The page failed")
+          } else {
+            Bundle(type = Enumeration(value = Bundle.BundleType.Searchset))
+          }
+
+        override suspend fun upload(request: UploadRequest): Resource {
+          throw UnsupportedOperationException()
+        }
+      }
+    val downloader =
+      DownloaderImpl(
+        testDataSource,
+        TestDownloadWorkManager(
+          listOf(DownloadRequest.of("Patient?_sort=_lastUpdated"), DownloadRequest.of(nextPage)),
+        ),
+      )
+
+    val failure = downloader.download().toList().filterIsInstance<DownloadState.Failure>().single()
+
+    failure.syncError.resourceType shouldBe ResourceType.Patient
+  }
+
+  @Test
+  fun downloaderShouldDownloadANextPageWhoseUrlNamesNoResourceType() = runTest {
+    val nextPage = "http://server/fhir?_getpages=1&_getpagesoffset=2&_count=2"
+    val requested = mutableListOf<String>()
+    val testDataSource =
+      object : DataSource {
+        override suspend fun download(downloadRequest: DownloadRequest): Resource {
+          requested.add((downloadRequest as UrlDownloadRequest).url)
+          return Bundle(type = Enumeration(value = Bundle.BundleType.Searchset))
+        }
+
+        override suspend fun upload(request: UploadRequest): Resource {
+          throw UnsupportedOperationException()
+        }
+      }
+    val downloader =
+      DownloaderImpl(
+        testDataSource,
+        TestDownloadWorkManager(
+          listOf(DownloadRequest.of("Patient?_sort=_lastUpdated"), DownloadRequest.of(nextPage)),
+        ),
+      )
+
+    val states = downloader.download().toList()
+
+    requested shouldContainExactly listOf("Patient?_sort=_lastUpdated", nextPage)
+    states.filterIsInstance<DownloadState.Failure>().shouldBeEmpty()
+  }
+
+  @Test
+  fun downloaderShouldReportAFailedSearchWithNoTypeInItsPathForTheTypeInItsTypeParameter() =
+    runTest {
+      val search = "http://server/fhir?_type=Patient&_lastUpdated=gt2026-01-01"
+      val testDataSource =
+        object : DataSource {
+          override suspend fun download(downloadRequest: DownloadRequest): Resource =
+            if ((downloadRequest as UrlDownloadRequest).url == search) {
+              throw IllegalStateException("The search failed")
+            } else {
+              Bundle(type = Enumeration(value = Bundle.BundleType.Searchset))
+            }
+
+          override suspend fun upload(request: UploadRequest): Resource {
+            throw UnsupportedOperationException()
+          }
+        }
+      val downloader =
+        DownloaderImpl(
+          testDataSource,
+          TestDownloadWorkManager(
+            listOf(DownloadRequest.of("Encounter"), DownloadRequest.of(search)),
+          ),
+        )
+
+      val failure =
+        downloader.download().toList().filterIsInstance<DownloadState.Failure>().single()
+
+      failure.syncError.resourceType shouldBe ResourceType.Patient
+    }
+
+  @Test
+  fun downloaderShouldReportAFailedSearchForTheFirstOfSeveralTypesInItsTypeParameter() = runTest {
+    val downloader =
+      DownloaderImpl(
+        failingDataSource,
+        TestDownloadWorkManager(listOf(DownloadRequest.of("?_type=Observation,Patient"))),
+      )
+
+    val failure = downloader.download().toList().filterIsInstance<DownloadState.Failure>().single()
+
+    failure.syncError.resourceType shouldBe ResourceType.Observation
+  }
+
+  private val failingDataSource =
+    object : DataSource {
+      override suspend fun download(downloadRequest: DownloadRequest): Resource =
+        throw IllegalStateException("The request failed")
+
+      override suspend fun upload(request: UploadRequest): Resource {
+        throw UnsupportedOperationException()
+      }
+    }
 
   companion object {
 
