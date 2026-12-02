@@ -16,12 +16,19 @@
 package dev.ohs.fhir.engine.sync.download
 
 import dev.ohs.fhir.engine.sync.SyncDataParams
+import dev.ohs.fhir.engine.toTimeZoneString
 import dev.ohs.fhir.model.r4.Binary
 import dev.ohs.fhir.model.r4.Bundle
 import dev.ohs.fhir.model.r4.Code
+import dev.ohs.fhir.model.r4.CodeableConcept
 import dev.ohs.fhir.model.r4.Enumeration
+import dev.ohs.fhir.model.r4.FhirDateTime
+import dev.ohs.fhir.model.r4.Instant as FhirInstant
+import dev.ohs.fhir.model.r4.Meta
+import dev.ohs.fhir.model.r4.Observation
 import dev.ohs.fhir.model.r4.OperationOutcome
 import dev.ohs.fhir.model.r4.Patient
+import dev.ohs.fhir.model.r4.Resource
 import dev.ohs.fhir.model.r4.Uri
 import dev.ohs.fhir.model.r4.terminologies.ResourceType
 import io.kotest.matchers.collections.shouldBeEmpty
@@ -30,6 +37,7 @@ import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
+import kotlin.time.Instant
 import kotlin.to
 import kotlinx.coroutines.test.runTest
 
@@ -318,10 +326,112 @@ class ResourceParamsBasedDownloadWorkManagerTest {
     downloadManager.processResponse(response)
     downloadManager.getNextRequest().shouldBeNull()
   }
+
+  @Test
+  fun process_response_should_not_save_last_updated_timestamp_if_next_url_is_present() = runTest {
+    val context = RecordingResourceParamsBasedDownloadWorkManagerContext()
+    val downloadManager = ResourceParamsBasedDownloadWorkManager(emptyMap(), context)
+
+    downloadManager.processResponse(
+      searchSet(nextUrl = "next_url", patient("Patient-Id-001", "2022-12-02T10:15:30Z")),
+    )
+
+    context.savedTimestamps.shouldBeEmpty()
+  }
+
+  @Test
+  fun process_response_should_save_latest_last_updated_timestamp_if_next_url_is_missing() =
+    runTest {
+      val context = RecordingResourceParamsBasedDownloadWorkManagerContext()
+      val downloadManager = ResourceParamsBasedDownloadWorkManager(emptyMap(), context)
+
+      downloadManager.processResponse(
+        searchSet(
+          nextUrl = "next_url",
+          patient("Patient-Id-001", "2022-12-02T10:15:30Z"),
+          patient("Patient-Id-002", "2022-12-04T10:15:30Z"),
+        ),
+      )
+      downloadManager.processResponse(
+        searchSet(nextUrl = null, patient("Patient-Id-003", "2022-12-03T10:15:30Z")),
+      )
+
+      context.savedTimestamps shouldBe
+        listOf(ResourceType.Patient to Instant.parse("2022-12-04T10:15:30Z").toTimeZoneString())
+    }
+
+  @Test
+  fun getNextRequest_shouldDiscardLastUpdatedTimestampOfResourceTypeWhoseLastPageWasNotProcessed() =
+    runTest {
+      val context = RecordingResourceParamsBasedDownloadWorkManagerContext()
+      val downloadManager =
+        ResourceParamsBasedDownloadWorkManager(
+          mapOf(ResourceType.Patient to emptyMap(), ResourceType.Observation to emptyMap()),
+          context,
+        )
+
+      downloadManager.getNextRequest()
+      downloadManager.processResponse(
+        searchSet(nextUrl = "next_url", patient("Patient-Id-001", "2022-12-02T10:15:30Z")),
+      )
+      // The response to this request does not arrive, so the Patient search ends here.
+      downloadManager.getNextRequest() shouldBe DownloadRequest.of("next_url")
+      downloadManager.getNextRequest()
+      downloadManager.processResponse(
+        searchSet(
+          nextUrl = null,
+          Observation(
+            id = "Observation-Id-001",
+            meta = Meta(lastUpdated = fhirInstant("2022-12-05T10:15:30Z")),
+            status = Enumeration(value = Observation.ObservationStatus.Final),
+            code = CodeableConcept(),
+          ),
+        ),
+      )
+
+      context.savedTimestamps shouldBe
+        listOf(
+          ResourceType.Observation to Instant.parse("2022-12-05T10:15:30Z").toTimeZoneString(),
+        )
+    }
+
+  private fun fhirInstant(iso: String) = FhirInstant(value = FhirDateTime.fromString(iso))
+
+  private fun patient(id: String, lastUpdated: String) =
+    Patient(id = id, meta = Meta(lastUpdated = fhirInstant(lastUpdated)))
+
+  private fun searchSet(nextUrl: String?, vararg resources: Resource) =
+    Bundle(
+      type = Enumeration(value = Bundle.BundleType.Searchset),
+      link =
+        listOfNotNull(
+          nextUrl?.let {
+            Bundle.Link(
+              url = Uri(value = it),
+              relation = dev.ohs.fhir.model.r4.String(value = "next"),
+            )
+          },
+        ),
+      entry = resources.map { Bundle.Entry(resource = it) },
+    )
 }
 
 val NoOpResourceParamsBasedDownloadWorkManagerContext =
   TestResourceParamsBasedDownloadWorkManagerContext(null)
+
+/**
+ * A [ResourceParamsBasedDownloadWorkManager.TimestampContext] that keeps what it is given to save.
+ */
+class RecordingResourceParamsBasedDownloadWorkManagerContext :
+  ResourceParamsBasedDownloadWorkManager.TimestampContext {
+  val savedTimestamps = mutableListOf<Pair<ResourceType, String?>>()
+
+  override suspend fun saveLastUpdatedTimestamp(resourceType: ResourceType, timestamp: String?) {
+    savedTimestamps.add(resourceType to timestamp)
+  }
+
+  override suspend fun getLasUpdateTimestamp(resourceType: ResourceType): String? = null
+}
 
 class TestResourceParamsBasedDownloadWorkManagerContext(private val lastUpdatedTimeStamp: String?) :
   ResourceParamsBasedDownloadWorkManager.TimestampContext {
