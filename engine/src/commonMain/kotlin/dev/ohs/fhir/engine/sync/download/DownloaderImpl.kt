@@ -62,17 +62,28 @@ internal class DownloaderImpl(
   }
 
   /**
-   * Returns the resource type named last in the path of the request's URL, or null when the path
-   * names none, as in a link to the next page of a search.
+   * Returns the resource type named last in the path of the request's URL, or first in its `_type`
+   * parameter when the path names none, or null when neither names one, as in a link to the next
+   * page of a search.
    */
   private fun DownloadRequest.toResourceType(): ResourceType? =
     when (this) {
       is UrlDownloadRequest ->
-        url.substringBefore('?').split('/').asReversed().firstNotNullOfOrNull { segment ->
-          ResourceType.entries.firstOrNull { it.name.equals(segment, ignoreCase = true) }
+        url.substringBefore('?').split('/').asReversed().firstNotNullOfOrNull {
+          it.toResourceTypeOrNull()
         }
+          ?: url
+            .substringAfter('?', "")
+            .split('&')
+            .firstOrNull { it.startsWith("_type=") }
+            ?.substringAfter('=')
+            ?.split(",", "%2C", ignoreCase = true)
+            ?.firstNotNullOfOrNull { it.toResourceTypeOrNull() }
       is BundleDownloadRequest -> ResourceType.Bundle
     }
+
+  private fun String.toResourceTypeOrNull(): ResourceType? =
+    ResourceType.entries.firstOrNull { it.name.equals(this, ignoreCase = true) }
 
   private suspend fun getProgressSummary() =
     downloadWorkManager

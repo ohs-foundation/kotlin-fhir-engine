@@ -407,6 +407,50 @@ class DownloaderImplTest {
     states.filterIsInstance<DownloadState.Failure>().shouldBeEmpty()
   }
 
+  @Test
+  fun downloaderShouldReportAFailedSearchWithNoTypeInItsPathForTheTypeInItsTypeParameter() =
+    runTest {
+      val search = "http://server/fhir?_type=Patient&_lastUpdated=gt2026-01-01"
+      val testDataSource =
+        object : DataSource {
+          override suspend fun download(downloadRequest: DownloadRequest): Resource =
+            if ((downloadRequest as UrlDownloadRequest).url == search) {
+              throw IllegalStateException("The search failed")
+            } else {
+              Bundle(type = Enumeration(value = Bundle.BundleType.Searchset))
+            }
+
+          override suspend fun upload(request: UploadRequest): Resource {
+            throw UnsupportedOperationException()
+          }
+        }
+      val downloader =
+        DownloaderImpl(
+          testDataSource,
+          TestDownloadWorkManager(
+            listOf(DownloadRequest.of("Encounter"), DownloadRequest.of(search)),
+          ),
+        )
+
+      val failure =
+        downloader.download().toList().filterIsInstance<DownloadState.Failure>().single()
+
+      failure.syncError.resourceType shouldBe ResourceType.Patient
+    }
+
+  @Test
+  fun downloaderShouldReportAFailedSearchForTheFirstOfSeveralTypesInItsTypeParameter() = runTest {
+    val downloader =
+      DownloaderImpl(
+        failingDataSource,
+        TestDownloadWorkManager(listOf(DownloadRequest.of("?_type=Observation,Patient"))),
+      )
+
+    val failure = downloader.download().toList().filterIsInstance<DownloadState.Failure>().single()
+
+    failure.syncError.resourceType shouldBe ResourceType.Observation
+  }
+
   private val failingDataSource =
     object : DataSource {
       override suspend fun download(downloadRequest: DownloadRequest): Resource =
