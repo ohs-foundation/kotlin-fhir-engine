@@ -41,4 +41,12 @@ class UtilDesktopTest {
       Instant.parse("2026-01-15T12:00:00Z").toTimeZoneString(TimeZone.of("America/New_York")),
     )
   }
+
+  @Test
+  fun toTimeZoneString_shouldWriteAnOffsetWithSecondsInWholeMinutes() {
+    assertEquals(
+      "1969-12-31T23:16:00-00:44",
+      Instant.parse("1970-01-01T00:00:00Z").toTimeZoneString(TimeZone.of("Africa/Monrovia")),
+    )
+  }
 }

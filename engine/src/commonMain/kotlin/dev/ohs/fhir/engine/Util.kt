@@ -21,16 +21,21 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.datetime.TimeZone
+import kotlinx.datetime.UtcOffset
+import kotlinx.datetime.asTimeZone
 import kotlinx.datetime.offsetAt
 import kotlinx.datetime.toLocalDateTime
 
 /**
  * Formats an [Instant] as an ISO 8601 date-time string with the offset [timeZone] has at that
- * instant.
+ * instant, in whole minutes.
  */
 internal fun Instant.toTimeZoneString(
   timeZone: TimeZone = TimeZone.currentSystemDefault(),
-): String = OffsetDateTime(toLocalDateTime(timeZone), offset = timeZone.offsetAt(this)).toString()
+): String {
+  val offset = UtcOffset(minutes = timeZone.offsetAt(this).totalSeconds / 60)
+  return OffsetDateTime(toLocalDateTime(offset.asTimeZone()), offset).toString()
+}
 
 /** Returns true if given string matches ISO date format i.e. "yyyy-MM-dd", false otherwise. */
 internal fun isValidDateOnly(date: String): Boolean = Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(date)
