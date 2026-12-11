@@ -50,6 +50,18 @@ For iOS, build the framework and run the demo from Xcode on a simulator.
 
 For a step-by-step introduction, see the [codelab](codelabs/README.md).
 
+## Skeleton FHIR server
+
+The `server` module is a minimal Ktor FHIR R4 server built on top of `:engine` (JVM). Run it locally
+on `http://127.0.0.1:8080` with:
+
+```bash
+./gradlew :server:run
+```
+
+See [`server/README.md`](server/README.md) for embedding it in a Ktor application, supported
+endpoints, and configuration options.
+
 ## User guide
 
 ### Adding the library dependency to your project
