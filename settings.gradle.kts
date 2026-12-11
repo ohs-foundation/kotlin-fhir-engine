@@ -18,6 +18,8 @@ rootProject.name = "kotlin-fhir-engine"
 
 include(":engine")
 
+include(":server")
+
 include(":engine-app")
 
 include(":benchmarks:core")

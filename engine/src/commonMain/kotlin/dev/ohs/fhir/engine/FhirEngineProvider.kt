@@ -27,6 +27,7 @@ import dev.ohs.fhir.engine.sync.FhirDataStore
 import dev.ohs.fhir.engine.sync.getDataStore
 import dev.ohs.fhir.engine.sync.remote.FhirHttpDataSource
 import dev.ohs.fhir.engine.sync.remote.KtorHttpService
+import dev.ohs.fhir.model.r4.terminologies.ResourceType
 
 /**
  * Provides singleton access to the [FhirEngine] instance.
@@ -122,6 +123,16 @@ object FhirEngineProvider {
    * by `XFhirQueryTranslator`.
    */
   internal fun getSearchParamProvider(): SearchParamDefinitionsProviderImpl? = searchParamProvider
+
+  /**
+   * Returns the active [SearchParamDefinition]s for [resourceType], including any custom search
+   * parameters registered in [FhirEngineConfiguration], or the standard FHIR R4 definitions if the
+   * engine has not been created yet.
+   */
+  fun getSearchParamDefinitions(resourceType: ResourceType): List<SearchParamDefinition> =
+    (searchParamProvider ?: SearchParamDefinitionsProviderImpl()).getByResourceType(
+      resourceType.name,
+    )
 
   /**
    * Closes the database and the data source, and returns the provider to its uninitialized state.
