@@ -27,6 +27,7 @@ import dev.ohs.fhir.model.r4.Bundle
 import dev.ohs.fhir.model.r4.OperationOutcome
 import dev.ohs.fhir.model.r4.Resource
 import dev.ohs.fhir.model.r4.terminologies.ResourceType
+import kotlin.time.Instant
 
 typealias ResourceSearchParams = Map<ResourceType, ParamMap>
 
@@ -35,6 +36,11 @@ typealias ResourceSearchParams = Map<ResourceType, ParamMap>
  * [Resource] search queries and parse [Bundle.BundleType.Searchset] type [Bundle]. This
  * implementation takes a DFS approach and downloads all available resources for a particular
  * [ResourceType] before moving on to the next [ResourceType].
+ *
+ * The last updated timestamp of a [ResourceType] is saved to the [TimestampContext] when a page
+ * with no `next` link arrives, and not after each page: the next download asks for resources
+ * updated after the saved timestamp, so saving it for a page whose later pages then fail to
+ * download would leave out the resources on those pages that have the same timestamp.
  */
 class ResourceParamsBasedDownloadWorkManager(
   syncParams: ResourceSearchParams,
@@ -43,6 +49,12 @@ class ResourceParamsBasedDownloadWorkManager(
   private val resourcesToDownloadWithSearchParams = ArrayDeque(syncParams.entries)
   private val urlOfTheNextPagesToDownloadForAResource = ArrayDeque<String>()
 
+  /**
+   * The latest last updated timestamp of each [ResourceType] in the pages processed since the
+   * current search began.
+   */
+  private val lastUpdatedTimestamps = mutableMapOf<ResourceType, Instant>()
+
   override suspend fun getNextRequest(): DownloadRequest? {
     if (urlOfTheNextPagesToDownloadForAResource.isNotEmpty()) {
       return urlOfTheNextPagesToDownloadForAResource.removeFirstOrNull()?.let {
@@ -50,6 +62,8 @@ class ResourceParamsBasedDownloadWorkManager(
       }
     }
 
+    // Timestamps still held here are from a search that did not reach its last page.
+    lastUpdatedTimestamps.clear()
     return resourcesToDownloadWithSearchParams.removeFirstOrNull()?.let { (resourceType, params) ->
       val newParams =
         params.toMutableMap().apply { putAll(getLastUpdatedParam(resourceType, params, context)) }
@@ -108,30 +122,25 @@ class ResourceParamsBasedDownloadWorkManager(
       return emptyList()
     }
 
-    response.link
-      .firstOrNull { component -> component.relation.value == "next" }
-      ?.url
-      ?.let { next -> next.value?.let { urlOfTheNextPagesToDownloadForAResource.add(it) } }
+    val nextUrl =
+      response.link.firstOrNull { component -> component.relation.value == "next" }?.url?.value
+    nextUrl?.let { urlOfTheNextPagesToDownloadForAResource.add(it) }
 
-    return response.entry
-      .mapNotNull { it.resource }
-      .also { resources ->
-        resources
-          .groupBy { ResourceType.valueOf(it.resourceType) }
-          .entries
-          .forEach { map ->
-            map.value
-              .mapNotNull { it.lastUpdated }
-              .let { lastUpdatedList ->
-                if (lastUpdatedList.isNotEmpty()) {
-                  context.saveLastUpdatedTimestamp(
-                    map.key,
-                    lastUpdatedList.maxOrNull()?.toTimeZoneString(),
-                  )
-                }
-              }
-          }
-      } as Collection<Resource>
+    val resources = response.entry.mapNotNull { it.resource }
+    resources
+      .groupBy { ResourceType.valueOf(it.resourceType) }
+      .forEach { (resourceType, resourcesOfType) ->
+        val latest = resourcesOfType.mapNotNull { it.lastUpdated }.maxOrNull() ?: return@forEach
+        val held = lastUpdatedTimestamps[resourceType]
+        if (held == null || latest > held) lastUpdatedTimestamps[resourceType] = latest
+      }
+    if (nextUrl == null) {
+      lastUpdatedTimestamps.forEach { (resourceType, timestamp) ->
+        context.saveLastUpdatedTimestamp(resourceType, timestamp.toTimeZoneString())
+      }
+      lastUpdatedTimestamps.clear()
+    }
+    return resources
   }
 
   interface TimestampContext {
